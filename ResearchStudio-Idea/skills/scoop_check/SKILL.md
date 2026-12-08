@@ -104,23 +104,37 @@ For each high-potential candidate, retrieve and read the full paper using the re
    ```
    The script downloads to `${CLAUDE_PROJECT_DIR}/papers/<pdf_name>.pdf`, verifies the result is a real PDF (HTML error pages saved as `.pdf` are a common failure mode), extracts text with `pdftotext -layout`, and falls back through plain `pdftotext` → `pdfplumber` → `pymupdf` if needed. On success it prints `ok: …` and the final `.txt` path on the last line; on failure it prints `FAILED: <reason>` and exits non-zero.
 3. **Read the extracted text.** Use the `Read` tool on the printed `.txt` path. Focus on the introduction (for claimed contributions), the method section (for the actual mechanism), the experiments section (for scope and assumptions), and the conclusion / limitations. Skim related-work for what the authors themselves consider prior art — this often surfaces additional papers to triage.
-4. **Fall back gracefully.** If `fetch_paper.sh` exits non-zero (paywall, 403, dead link, scanned-image PDF that no extractor can handle), try `WebFetch` on the abstract / HTML version with a targeted question, and record the limitation explicitly. Do not pretend to have read the full paper when you have not — the deep dive's value comes from grounding judgments in the body of the work.
+4. **Recover the article body after a PDF failure.** Keep each failed PDF
+   receipt. For selected biomedical candidates still missing a verified body,
+   use a registered structured full-text reader before falling back to the abstract.
 
-   If the selected candidate already carries a PMID/PMCID, including an ID in
-   `source_metadata` or its PubMed/PMC link, use an available biomedical
-   full-text consumer's native ID command after the PDF/handoff routes fail.
-   For example, when BioMCP is already installed:
-   ```bash
-   biomcp get article "<PMID or PMCID from the selected candidate>" fulltext --json
-   ```
-   Do not install a new dependency or supply an independently chosen body URL.
-   Keep the PDF failure receipt and record which consumer actually returned the
-   body. Check its DOI/title and PMC identity against the selected candidate;
-   use section/paragraph locators for XML/HTML text, not invented PDF pages.
-   Provider OA/version/licence metadata does not establish the version or
-   rights of the returned copy. Inspect the actual source before asserting
-   them. If no available consumer returns a verified body, retain abstract-only
-   scope. BioMCP is an optional existing tool, not a bundled ResearchStudio dependency.
+   - Read the article identifiers from the unchanged candidate or its
+     `source_metadata`. Normalize a PMC article identifier or NCBI PMC article
+     link to `PMC` followed by its digits. Match it to the same work; skip
+     ambiguous or conflicting identifiers. An exact DOI or PMID also works
+     when the reader accepts it. Do not construct a full-text URL.
+   - If pyEuropePMC MCP is available, call `get_papers_fulltext_batch` once for
+     these unresolved candidates. Set `max_chars_per_paper` to 16000 and
+     `max_total_chars` to 40000. Request sections relevant to the comparison,
+     such as methods, results, or limitations. The tool matches headings, so
+     use its outline or a narrower section read if a needed passage is missing.
+   - Check the returned title and PMCID against the candidate and carry its
+     formal DOI into the evidence record. If the returned identity is
+     incomplete or ambiguous, verify the DOI-to-PMCID match with the reader's
+     metadata lookup before using the body. Require relevant body text from an
+     `ok` result. A truncation flag limits coverage even if the needed passage
+     is present. Record the reader, scope, and section or paragraph locators.
+   - If that reader is unavailable or does not return a usable body, use an
+     already-installed BioMCP where applicable:
+     ```bash
+     biomcp get article "<PMID or PMCID from the selected candidate>" fulltext --json
+     ```
+   - For candidates still unresolved, use the existing typed source handoff
+     below or ask `WebFetch` for a targeted check of the original HTML. Report
+     abstract-only coverage when no body was verified. Confirm the source
+     itself before assigning a manuscript version or reuse rights. The
+     structured readers are optional and require no ResearchStudio dependency
+     installation.
 
    Before reducing the candidate to abstract-only, use an explicit same-paper
    source handoff when one is available. A paper JSON record can contain typed
