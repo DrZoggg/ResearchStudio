@@ -103,6 +103,87 @@ class DiscoveredMetadataTest(unittest.TestCase):
             self.assertFalse((Path(scratch) / "papers/selected.txt").exists())
 
 
+class ExactOpenAlexFallbackTest(unittest.TestCase):
+    def setUp(self):
+        self.reader = load_reader()
+        self.primary = "https://doi.org/" + DOI
+        self.pdf = "https://repository.example/accepted.pdf"
+        self.work = {
+            "id": "https://openalex.org/W123", "doi": self.primary,
+            "locations": [
+                {"is_oa": True, "pdf_url": self.primary + "#duplicate"},
+                {"is_oa": False, "pdf_url": "https://publisher.example/closed.pdf"},
+                {"is_oa": True, "pdf_url": self.pdf, "version": "acceptedVersion"},
+            ],
+        }
+
+    def run_reader(self, responses, resolve=True):
+        with tempfile.TemporaryDirectory() as scratch:
+            record = Path(scratch) / "candidate.json"
+            record.write_text(json.dumps({"doi": DOI, "title": TITLE}), encoding="utf-8")
+            args = [self.primary, "selected", "--paper-json", str(record)]
+            if resolve:
+                args.append("--resolve-openalex")
+            with patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": scratch}):
+                with patch.object(self.reader, "get_bytes", side_effect=responses) as get:
+                    with patch.object(self.reader, "pdf_text", return_value=TEXT.decode() + "\f"):
+                        code = self.reader.main(args)
+            receipt = json.loads((Path(scratch) / "papers/selected.receipt.json").read_text())
+            return code, receipt, get.call_args_list
+
+    def primary_html(self):
+        return b"<html>Publisher landing page</html>", "text/html", self.primary, 200
+
+    def openalex_response(self):
+        url = "https://api.openalex.org/works/https://doi.org/" + DOI
+        return json.dumps(self.work).encode(), "application/json", url, 200
+
+    def test_failed_candidate_url_resolves_same_paper_and_retains_provenance(self):
+        code, receipt, calls = self.run_reader([
+            self.primary_html(), self.openalex_response(), (b"%PDF-fixture", "application/pdf", self.pdf, 200)
+        ])
+        self.assertEqual(code, 0)
+        self.assertEqual([call.args[0] for call in calls], [
+            self.primary, "https://api.openalex.org/works/https://doi.org/" + DOI
+            + "?select=id,doi,ids,best_oa_location,locations", self.pdf,
+        ])
+        self.assertEqual(receipt["openalex_lookup"]["work_id"], self.work["id"])
+        self.assertEqual(receipt["source_used"]["provider_version"], "acceptedVersion")
+        self.assertEqual(receipt["identity_check"], "same_doi_and_title_in_front_matter")
+
+    def test_wrong_doi_is_rejected_before_fetching_a_pdf(self):
+        self.work["doi"] = DOI + "0"
+        code, receipt, calls = self.run_reader([self.primary_html(), self.openalex_response()])
+        self.assertEqual(code, 1)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("different or missing DOI", receipt["openalex_lookup"]["error"])
+
+    def test_lookup_is_skipped_on_primary_success_or_without_the_option(self):
+        for responses, resolve, expected in [
+                ([(b"%PDF-fixture", "application/pdf", self.primary, 200)], True, 0),
+                ([self.primary_html()], False, 1)]:
+            with self.subTest(resolve=resolve):
+                code, receipt, calls = self.run_reader(responses, resolve)
+                self.assertEqual(code, expected)
+                self.assertEqual(len(calls), 1)
+                self.assertNotIn("openalex_lookup", receipt)
+
+    def test_api_failure_is_recorded_without_retrying(self):
+        code, receipt, calls = self.run_reader([self.primary_html(), TimeoutError("No response")])
+        self.assertEqual(code, 1)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("TimeoutError", receipt["openalex_lookup"]["error"])
+
+    def test_pmc_identity_is_available_when_all_pdf_routes_fail(self):
+        self.work["ids"] = {"pmcid": "https://www.ncbi.nlm.nih.gov/pmc/articles/12345"}
+        code, receipt, calls = self.run_reader([
+            self.primary_html(), self.openalex_response(), (b"<html>No PDF</html>", "text/html", self.pdf, 200)
+        ])
+        self.assertEqual(code, 1)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(receipt["openalex_lookup"]["pmcid"], "PMC12345")
+
+
 class PDFIdentityTest(unittest.TestCase):
     def setUp(self):
         self.reader = load_reader()

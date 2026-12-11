@@ -2,9 +2,10 @@
 """Read a selected paper using explicit DOI-bound full-text alternatives.
 
 The caller supplies a paper record, or an index URL already obtained through a
-source handoff. No search, source URL guessing, account access, or paid API is
-performed. The original PDF is tried first. Alternative sources must match the
-selected DOI and title, and retain their version/licence/hash provenance.
+source handoff. The original PDF is tried first. An optional exact-DOI OpenAlex
+lookup can supply public PDF locations after the supplied sources fail.
+Alternative sources must match the selected DOI and title and retain their
+version, licence and byte provenance.
 """
 from __future__ import annotations
 
@@ -26,6 +27,7 @@ import urllib.parse
 import urllib.request
 
 MAX_BYTES = 32 * 1024 * 1024
+MAX_OPENALEX_PDF_ATTEMPTS = 3
 
 
 def normalize_doi(value):
@@ -113,11 +115,11 @@ def record_doi(record):
     return normalize_doi(record.get("doi") or record.get("doi_url"))
 
 
-def get_bytes(url):
+def get_bytes(url, *, timeout=40):
     if urllib.parse.urlsplit(url).scheme not in {"http", "https"}:
         raise ValueError("Source URL must use HTTP or HTTPS")
     request = urllib.request.Request(url, headers={"User-Agent": "ResearchStudio-fulltext/1.0"})
-    with urllib.request.urlopen(request, timeout=40) as response:
+    with urllib.request.urlopen(request, timeout=timeout) as response:
         body = response.read(MAX_BYTES + 1)
         if len(body) > MAX_BYTES:
             raise ValueError("Source exceeds 32 MiB limit")
@@ -220,10 +222,10 @@ def pmcid_key(value):
 
 
 def metadata_pdf_sources(record, doi):
-    """Use OA PDF locations already returned by normal paper-search.
+    """Use OA PDF locations from a DOI-bound OpenAlex record.
 
     Provider rights/version claims remain labelled as metadata, not an actual
-    body inspection. No URL is guessed and no extra record lookup is performed.
+    body inspection.
     """
     result = []
     known_pmcid = pmcid_key(record.get("pmcid") or (record.get("identifiers") or {}).get("pmcid"))
@@ -264,6 +266,57 @@ def metadata_pdf_sources(record, doi):
             if source not in result:
                 result.append(source)
     return result
+
+
+def resolve_openalex_pdf_sources(record, doi, receipt):
+    """Resolve one selected DOI and keep only previously untried OA PDFs."""
+    if not re.fullmatch(r"10\.\d{4,9}/\S+", doi):
+        return []
+    work_url = "https://api.openalex.org/works/https://doi.org/" + urllib.parse.quote(doi, safe="/")
+    work_url += "?select=id,doi,ids,best_oa_location,locations"
+    lookup = {"url": work_url, "status": "failed"}
+    receipt["openalex_lookup"] = lookup
+    try:
+        raw, _, final_url, status = get_bytes(work_url, timeout=12)
+        lookup.update(http=status, final_url=final_url, bytes=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        work = json.loads(raw)
+        if not isinstance(work, dict) or record_doi(work) != doi:
+            raise ValueError("OpenAlex returned a different or missing DOI")
+        lookup["work_id"] = work.get("id")
+        ids = work.get("ids") or {}
+        locations = work.get("locations") or []
+        if not isinstance(ids, dict) or not isinstance(locations, list):
+            raise ValueError("OpenAlex returned malformed work locations or identifiers")
+        metadata = {
+            "source": "open_alex", "id": work.get("id"), "doi": work.get("doi"),
+            "pmcid": ids.get("pmcid"), "locations": [work.get("best_oa_location"), *locations],
+        }
+        sources = metadata_pdf_sources({**record, "source_metadata": [metadata]}, doi)
+        pmcid = pmcid_key(metadata["pmcid"])
+        if pmcid:
+            lookup["pmcid"] = "PMC" + pmcid
+    except urllib.error.HTTPError as error:
+        lookup.update(http=error.code, error="HTTP " + str(error.code))
+        return []
+    except (OSError, ValueError) as error:
+        lookup["error"] = type(error).__name__ + ": " + str(error)
+        return []
+
+    attempted_urls = {
+        urllib.parse.urldefrag(url)[0]
+        for attempt in receipt["attempts"]
+        for url in (attempt["url"], attempt.get("final_url"))
+        if url
+    }
+    available = []
+    for source in sources:
+        url = urllib.parse.urldefrag(source["url"])[0]
+        if url in attempted_urls or urllib.parse.urlsplit(url).scheme != "https":
+            continue
+        attempted_urls.add(url)
+        available.append({**source, "provider_field": "locations.pdf_url"})
+    lookup.update(status="ok", new_pdf_locations=len(available))
+    return available[:MAX_OPENALEX_PDF_ATTEMPTS]
 
 
 def alternatives(record, doi):
@@ -310,11 +363,15 @@ def main(argv=None):
     parser.add_argument("--doi")
     parser.add_argument("--paper-json", type=Path)
     parser.add_argument("--source-index")
+    parser.add_argument("--resolve-openalex", action="store_true",
+                        help="Resolve the selected DOI in OpenAlex after supplied sources fail")
     args = parser.parse_args(argv)
     if not args.paper_json and not args.source_index:
         parser.error("supply --paper-json or --source-index for source handoff")
     if args.source_index and not args.doi:
         parser.error("--source-index requires the selected paper's --doi")
+    if args.resolve_openalex and not args.paper_json:
+        parser.error("--resolve-openalex requires --paper-json")
     if Path(args.pdf_name).name != args.pdf_name or args.pdf_name in {"", ".", ".."} or "/" in args.pdf_name or "\\" in args.pdf_name:
         parser.error("pdf_name must be a filename, not a path")
     project = os.environ.get("CLAUDE_PROJECT_DIR")
@@ -330,6 +387,7 @@ def main(argv=None):
     seen = set()
     responses = {}
     alternatives_added = False
+    lookup_openalex = args.resolve_openalex
     try:
         if args.paper_json:
             payload = json.loads(args.paper_json.read_text(encoding="utf-8"))
@@ -341,7 +399,15 @@ def main(argv=None):
             record = select_record(json.loads(raw), doi)
             receipt["index_read"] = {"url": args.source_index, "final_url": final_url, "http": status, "bytes": len(raw), "sha256": hashlib.sha256(raw).hexdigest()}
         sources = [primary_source(args.pdf_url, record, doi)]
-        while sources:
+        while sources or not alternatives_added or lookup_openalex:
+            if not sources:
+                if not alternatives_added:
+                    sources = alternatives(record, doi)
+                    alternatives_added = True
+                else:
+                    sources = resolve_openalex_pdf_sources(record, doi, receipt)
+                    lookup_openalex = False
+                continue
             source = sources.pop(0)
             url = source["url"]
             source_key = (url, source["kind"])
@@ -401,11 +467,11 @@ def main(argv=None):
                 attempt.update(http=error.code, error="HTTP " + str(error.code))
             except Exception as error:
                 attempt["error"] = type(error).__name__ + ": " + str(error)
-            if not sources and not alternatives_added:
-                sources.extend(alternatives(record, doi))
-                alternatives_added = True
         if receipt["status"] != "ok":
-            receipt["error"] = "No supplied same-paper source produced verified full text"
+            receipt["error"] = (
+                "No same-paper source produced verified full text" if args.resolve_openalex
+                else "No supplied same-paper source produced verified full text"
+            )
     except Exception as error:
         receipt["error"] = type(error).__name__ + ": " + str(error)
     receipt_path = output / (args.pdf_name + ".receipt.json")

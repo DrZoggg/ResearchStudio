@@ -91,14 +91,14 @@ For each high-potential candidate, retrieve and read the full paper using the re
 
 **Budget per paper.** Skim, don't read end-to-end. The deep dive's purpose is to verify the four axes against the body of the paper — not to summarize the whole work. A practical heuristic: once you've quoted or referenced **three concrete passages** that together pin down the problem setup, the core mechanism, and the scope/assumptions, you have enough to fill in the verified record — stop reading. If the extracted `.txt` is unusually large (e.g., a long thesis, a survey, or a paper with extensive appendices), restrict the skim to the introduction, method, and conclusion / limitations sections and note the partial coverage in the candidate's record. If `fetch_paper.sh` fails or produces garbled output, stop early and use the graceful fallback in sub-step 4 below rather than burning the budget on retries.
 
-1. **Resolve a PDF URL.** Start from the source link / ID recorded in Step 3. Keep each selected `paper-search` candidate as an unchanged JSON record, including its `source_metadata`. When that record contains OpenAlex OA PDF locations, pass it directly to the bundled reader; use the candidate's own `url` (or `https://doi.org/<candidate DOI>`) as the first argument if no direct PDF was already discovered. No author-site index or manually constructed alternative is needed:
+1. **Resolve a PDF URL.** Start from the source link / ID recorded in Step 3. Pass the selected `paper-search` candidate with its DOI, title and any existing `source_metadata` to the bundled reader. Use a direct PDF from that candidate when available. Otherwise, use the candidate's own URL or its DOI resolver:
    ```bash
-   scripts/fetch_paper.sh "<candidate URL or DOI URL>" "<pdf_name>" --paper-json "<candidate.json>"
+   scripts/fetch_paper.sh "<candidate URL or DOI URL>" "<pdf_name>" --paper-json "<candidate.json>" --resolve-openalex
    ```
-   This tries the original URL, then PDF URLs explicitly marked `is_oa: true` in the already returned OpenAlex locations. It performs no new search or guessed URL construction. Each downloaded body must still pass the selected DOI and title check. Provider licence/version claims stay labelled as metadata in the receipt; inspect the actual paper before calling a PMC copy a version of record. If the metadata supplies only a PMC landing page, retain it as a reading route rather than inventing a PDF URL.
+   The reader first tries the original and supplied same-paper sources. If they fail, `--resolve-openalex` looks up the selected DOI once with the public OpenAlex API and tries up to three new HTTPS PDF locations marked `is_oa: true`. Omit the option when using only the supplied sources. The DOI lookup is a source handoff after selection. Each downloaded body must pass the selected DOI and title check, and the receipt records the successful version and licence as provider metadata. When a record supplies a PMC landing page, use the biomedical full-text route in step 4.
 
    For arXiv entries, convert `https://arxiv.org/abs/<id>` to `https://arxiv.org/pdf/<id>.pdf`. For OpenReview / ACL Anthology / publisher pages without such a candidate record, follow the "PDF" link. Use `WebFetch` first only to locate the PDF URL when it is not obvious (e.g., ask it "what is the direct PDF link on this page?").
-2. **Fetch and extract with the bundled script.** Pick a `<pdf_name>` that identifies the paper (e.g., a slugified title or the arXiv ID like `2310_12345`) so multiple candidates don't clobber each other, then run:
+2. **Fetch a standalone PDF URL.** If step 1 already ran the bundled reader, proceed to the text or failure handling below. Otherwise, pick a `<pdf_name>` that identifies the paper (e.g., a slugified title or the arXiv ID like `2310_12345`) so multiple candidates don't clobber each other, then run:
    ```bash
    scripts/fetch_paper.sh "<PDF_URL>" "<pdf_name>"
    ```
@@ -108,8 +108,9 @@ For each high-potential candidate, retrieve and read the full paper using the re
    receipt. For selected biomedical candidates still missing a verified body,
    use a registered structured full-text reader before falling back to the abstract.
 
-   - Read the article identifiers from the unchanged candidate or its
-     `source_metadata`. Normalize a PMC article identifier or NCBI PMC article
+   - Read the article identifiers from the unchanged candidate, its
+     `source_metadata` or the PDF receipt's verified `openalex_lookup.pmcid`.
+     Normalize a PMC article identifier or NCBI PMC article
      link to `PMC` followed by its digits. Match it to the same work; skip
      ambiguous or conflicting identifiers. An exact DOI or PMID also works
      when the reader accepts it. Do not construct a full-text URL.
@@ -127,7 +128,7 @@ For each high-potential candidate, retrieve and read the full paper using the re
    - If that reader is unavailable or does not return a usable body, use an
      already-installed BioMCP where applicable:
      ```bash
-     biomcp get article "<PMID or PMCID from the selected candidate>" fulltext --json
+     biomcp get article "<same-paper PMID or PMCID>" fulltext --json
      ```
    - For candidates still unresolved, use the existing typed source handoff
      below or ask `WebFetch` for a targeted check of the original HTML. Report
